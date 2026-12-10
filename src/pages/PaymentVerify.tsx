@@ -34,6 +34,12 @@ export default function PaymentVerify() {
   };
 
   const getAuthToken = useCallback(async (): Promise<string> => {
+    try {
+      await auth.authStateReady();
+    } catch {
+      // ignore
+    }
+
     if (auth.currentUser) {
       try {
         return await auth.currentUser.getIdToken();
@@ -109,7 +115,13 @@ export default function PaymentVerify() {
         const result = await response.json();
 
         if (response.ok && result.status === 'success') {
-          if (result.persistedByServer === false && result.userId) {
+          try {
+            await auth.authStateReady();
+          } catch {
+            // ignore
+          }
+
+          if (result.persistedByServer !== true && result.userId) {
             const nowIso = new Date().toISOString();
             const verifiedOrderId = String(result.orderId || orderId);
             const verifiedPaymentId = String(result.paymentId || result.hdfcPaymentId || verifiedOrderId);
@@ -145,31 +157,35 @@ export default function PaymentVerify() {
                   };
               await setDoc(doc(db, 'users', result.userId), userPatch, { merge: true });
 
-              await setDoc(
-                doc(db, 'payments', verifiedPaymentId),
-                {
-                  id: verifiedPaymentId,
-                  userId: result.userId,
-                  studentName: result.studentName || '',
-                  studentEmail: result.studentEmail || '',
-                  college: result.college || '',
-                  paymentGateway: 'hdfc',
-                  orderId: verifiedOrderId,
-                  paymentId: verifiedPaymentId,
-                  hdfcOrderId: verifiedOrderId,
-                  hdfcPaymentId: verifiedPaymentId,
-                  razorpayOrderId: verifiedOrderId,
-                  razorpayPaymentId: verifiedPaymentId,
-                  amount: amountNum,
-                  amountPaise: Math.round(amountNum * 100),
-                  currency: result.currency || 'INR',
-                  status: 'success',
-                  gatewayStatus: result.gatewayStatus || 'CHARGED',
-                  verifiedBy: 'hdfc_client_sync',
-                  timestamp: nowIso,
-                },
-                { merge: true }
-              );
+              try {
+                await setDoc(
+                  doc(db, 'payments', verifiedPaymentId),
+                  {
+                    id: verifiedPaymentId,
+                    userId: result.userId,
+                    studentName: result.studentName || '',
+                    studentEmail: result.studentEmail || '',
+                    college: result.college || '',
+                    paymentGateway: 'hdfc',
+                    orderId: verifiedOrderId,
+                    paymentId: verifiedPaymentId,
+                    hdfcOrderId: verifiedOrderId,
+                    hdfcPaymentId: verifiedPaymentId,
+                    razorpayOrderId: verifiedOrderId,
+                    razorpayPaymentId: verifiedPaymentId,
+                    amount: amountNum,
+                    amountPaise: Math.round(amountNum * 100),
+                    currency: result.currency || 'INR',
+                    status: 'success',
+                    gatewayStatus: result.gatewayStatus || 'CHARGED',
+                    verifiedBy: 'hdfc_client_sync',
+                    timestamp: nowIso,
+                  },
+                  { merge: true }
+                );
+              } catch (payDocErr) {
+                console.warn('Payment receipt doc sync note:', payDocErr);
+              }
             } catch (syncErr) {
               console.warn('Client payment Firestore sync warning:', syncErr);
             }
@@ -320,7 +336,20 @@ export default function PaymentVerify() {
             )}
 
             <button
-              onClick={() => navigate(returnDestination, { replace: true })}
+              onClick={async () => {
+                try {
+                  await auth.authStateReady();
+                  await refreshProfile();
+                } catch {
+                  // ignore
+                }
+                const dest = auth.currentUser
+                  ? returnDestination === '/login?paid=true'
+                    ? '/dashboard'
+                    : returnDestination
+                  : '/login?paid=true';
+                navigate(dest, { replace: true });
+              }}
               className="w-full h-12 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs uppercase tracking-wider rounded-2xl flex items-center justify-center gap-2 cursor-pointer transition"
             >
               <span>Continue to Dashboard</span>

@@ -116,10 +116,28 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
+    let unsubscribeProfile: (() => void) | null = null;
+
+    const unsubscribeAuth = onAuthStateChanged(auth, async (currentUser) => {
+      if (unsubscribeProfile) {
+        unsubscribeProfile();
+        unsubscribeProfile = null;
+      }
+
       setUser(currentUser);
       if (currentUser) {
         await loadUserProfile(currentUser);
+        unsubscribeProfile = onSnapshot(
+          doc(db, 'users', currentUser.uid),
+          (snap) => {
+            if (snap.exists()) {
+              setProfile({ uid: snap.id, ...(snap.data() as UserProfile) });
+            }
+          },
+          (err) => {
+            console.warn('Profile snapshot listener note:', err);
+          }
+        );
       } else {
         setProfile(null);
         setAdminProfile(null);
@@ -128,7 +146,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
     });
 
-    return () => unsubscribe();
+    return () => {
+      if (unsubscribeProfile) unsubscribeProfile();
+      unsubscribeAuth();
+    };
   }, []);
 
   const login = async (identifierOrEmail: string, password: string) => {
@@ -217,8 +238,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   const refreshProfile = async () => {
-    if (user) {
-      await loadUserProfile(user);
+    const activeUser = user || auth.currentUser;
+    if (activeUser) {
+      await loadUserProfile(activeUser);
     }
   };
 
