@@ -262,8 +262,8 @@ export const DEFAULT_SITE_SETTINGS = {
       category: 'Payment'
     },
     {
-      q: 'Is Razorpay online payment secure?',
-      a: 'Yes. All payments are processed via Razorpay with 256-bit bank-grade SSL encryption. Supported modes include UPI (Google Pay, PhonePe, Paytm), NetBanking, Debit/Credit cards, and Wallets.',
+      q: 'Is HDFC SmartGateway online payment secure?',
+      a: 'Yes. All payments are processed via HDFC Bank SmartGateway with 256-bit bank-grade SSL encryption. Supported modes include UPI (Google Pay, PhonePe, Paytm), NetBanking, and Debit/Credit cards.',
       category: 'Payment'
     },
     {

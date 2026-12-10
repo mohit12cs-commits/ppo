@@ -69,21 +69,29 @@ export default function ManagePayments() {
       const pSnap = await getDocs(collection(db, 'payments')).catch(() => null);
       let list: PaymentRecord[] = [];
       if (pSnap && !pSnap.empty) {
-        list = pSnap.docs.map(d => ({ id: d.id, ...d.data() } as PaymentRecord));
+        list = pSnap.docs
+          .map(d => ({ id: d.id, ...d.data() } as PaymentRecord))
+          .filter(p => p.status !== 'failed');
       }
 
       // Merge any user marked paid who might not have a payment record yet
       Object.values(uMap).forEach(u => {
         const isPaid = u.isPaid || u.hasPaid || u.paymentStatus === 'success';
-        if (isPaid && !list.some(p => p.userId === u.uid || p.razorpayPaymentId === u.razorpayPaymentId)) {
+        const userPaymentRef = u.hdfcPaymentId || u.paymentId || u.razorpayPaymentId;
+        if (isPaid && !list.some(p => p.userId === u.uid || (userPaymentRef && (p.hdfcPaymentId === userPaymentRef || p.razorpayPaymentId === userPaymentRef)))) {
           list.push({
-            id: u.razorpayPaymentId || `pay_${u.uid}`,
+            id: userPaymentRef || `pay_${u.uid}`,
             userId: u.uid,
             studentName: u.fullName || 'Student',
             studentEmail: u.email || '',
             college: u.college || '',
-            razorpayOrderId: u.razorpayOrderId || 'order_auto',
-            razorpayPaymentId: u.razorpayPaymentId || `pay_verified_${u.uid.slice(0, 6)}`,
+            paymentGateway: u.paymentGateway || 'hdfc',
+            orderId: u.hdfcOrderId || u.orderId || u.razorpayOrderId || 'order_auto',
+            paymentId: userPaymentRef || `pay_verified_${u.uid.slice(0, 6)}`,
+            hdfcOrderId: u.hdfcOrderId || u.orderId || u.razorpayOrderId || 'order_auto',
+            hdfcPaymentId: userPaymentRef || `pay_verified_${u.uid.slice(0, 6)}`,
+            razorpayOrderId: u.razorpayOrderId || u.hdfcOrderId || 'order_auto',
+            razorpayPaymentId: userPaymentRef || `pay_verified_${u.uid.slice(0, 6)}`,
             amount: u.paymentAmount || 1000,
             amountPaise: (u.paymentAmount || 1000) * 100,
             currency: 'INR',
@@ -114,9 +122,11 @@ export default function ManagePayments() {
       await loadPayments();
       setLastSynced(new Date());
 
-      const msg = data.items && data.items.length > 0
-        ? `Synced ${data.items.length} live Razorpay transactions successfully!`
-        : `Ledger synced: Last 100 payment transactions verified and up to date.`;
+      const msg = data.updated > 0
+        ? `Reconciled ${data.updated} HDFC SmartGateway transaction(s) (checked ${data.checked} pending orders)!`
+        : data.items && data.items.length > 0
+        ? `Synced ${data.items.length} gateway transactions successfully!`
+        : `Ledger synced: Checked ${data.checked || 0} recent orders; all records are up to date.`;
 
       setSyncSuccessMsg(msg);
       setTimeout(() => setSyncSuccessMsg(null), 4000);
@@ -158,6 +168,7 @@ export default function ManagePayments() {
     setVerifying(true);
     try {
       const paymentId = manualTxnId.trim() || `MANUAL_VERIFIED_${Date.now()}`;
+      const orderId = `ORDER_ADMIN_${Date.now()}`;
       const amount = Number(manualAmount) || 1000;
       const verifiedAt = new Date().toISOString();
 
@@ -167,6 +178,12 @@ export default function ManagePayments() {
         hasPaid: true,
         paymentStatus: 'success',
         paymentAmount: amount,
+        paymentGateway: 'manual',
+        orderId,
+        paymentId,
+        hdfcOrderId: orderId,
+        hdfcPaymentId: paymentId,
+        razorpayOrderId: orderId,
         razorpayPaymentId: paymentId,
         paymentVerifiedAt: verifiedAt,
         verifiedByAdmin: true,
@@ -180,7 +197,12 @@ export default function ManagePayments() {
         studentName: st.fullName || 'Student',
         studentEmail: st.email || '',
         college: st.college || '',
-        razorpayOrderId: `ORDER_ADMIN_${Date.now()}`,
+        paymentGateway: 'manual',
+        orderId,
+        paymentId,
+        hdfcOrderId: orderId,
+        hdfcPaymentId: paymentId,
+        razorpayOrderId: orderId,
         razorpayPaymentId: paymentId,
         amount: amount,
         amountPaise: amount * 100,
@@ -219,10 +241,11 @@ export default function ManagePayments() {
   const filteredPayments = useMemo(() => {
     const q = search.toLowerCase().trim();
     if (!q) return payments;
-    return payments.filter(p => 
+    return payments.filter(p =>
       p.studentName?.toLowerCase().includes(q) ||
       p.studentEmail?.toLowerCase().includes(q) ||
-      p.razorpayPaymentId?.toLowerCase().includes(q) ||
+      (p.hdfcPaymentId || p.paymentId || p.razorpayPaymentId)?.toLowerCase().includes(q) ||
+      (p.hdfcOrderId || p.orderId || p.razorpayOrderId)?.toLowerCase().includes(q) ||
       p.college?.toLowerCase().includes(q)
     );
   }, [payments, search]);
@@ -240,6 +263,9 @@ export default function ManagePayments() {
         email: p.studentEmail,
         college: p.college,
         paymentAmount: p.amount,
+        paymentGateway: p.paymentGateway,
+        hdfcPaymentId: p.hdfcPaymentId,
+        hdfcOrderId: p.hdfcOrderId,
         razorpayPaymentId: p.razorpayPaymentId,
         razorpayOrderId: p.razorpayOrderId,
         paymentVerifiedAt: p.timestamp
@@ -258,10 +284,11 @@ export default function ManagePayments() {
   // Export Payments CSV
   const handleExportCsv = () => {
     if (filteredPayments.length === 0) return;
-    const headers = ['Payment ID', 'Order ID', 'Student Name', 'Email', 'College', 'Amount (INR)', 'Status', 'Date'];
+    const headers = ['Payment ID', 'Order ID', 'Gateway', 'Student Name', 'Email', 'College', 'Amount (INR)', 'Status', 'Date'];
     const rows = filteredPayments.map(p => [
-      `"${p.razorpayPaymentId}"`,
-      `"${p.razorpayOrderId}"`,
+      `"${p.hdfcPaymentId || p.paymentId || p.razorpayPaymentId}"`,
+      `"${p.hdfcOrderId || p.orderId || p.razorpayOrderId}"`,
+      `"${p.paymentGateway || 'hdfc'}"`,
       `"${p.studentName || ''}"`,
       `"${p.studentEmail || ''}"`,
       `"${p.college || ''}"`,
@@ -286,7 +313,7 @@ export default function ManagePayments() {
             Payments Ledger & Reconciliation
           </h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Razorpay transaction records, last 100 payments sync, auto-sync (5 min), and verified slips
+            HDFC SmartGateway transaction records, order reconciliation sync, auto-sync (5 min), and verified slips
           </p>
         </div>
 
@@ -306,14 +333,14 @@ export default function ManagePayments() {
             )}
           </button>
 
-          {/* Razorpay Gateway Keys Link */}
+          {/* HDFC SmartGateway Keys Link */}
           <Link
             to="/admin/settings"
             className="px-3.5 py-2.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold flex items-center gap-1.5 shadow-xs transition cursor-pointer border border-slate-200"
-            title="Configure Razorpay Key ID and Secret in Database"
+            title="Configure HDFC SmartGateway credentials"
           >
             <CreditCard className="w-4 h-4 text-indigo-600" />
-            <span>Gateway API Keys</span>
+            <span>HDFC Gateway Keys</span>
           </Link>
 
           {/* Sync Button (Last 100 Payments) */}
@@ -454,7 +481,7 @@ export default function ManagePayments() {
                 filteredPayments.map((p) => (
                   <tr key={p.id} className="hover:bg-slate-50/60 transition">
                     <td className="py-3 px-4 font-mono font-medium text-slate-700">
-                      {p.razorpayPaymentId}
+                      {p.hdfcPaymentId || p.paymentId || p.razorpayPaymentId}
                     </td>
 
                     <td className="py-3 px-4">

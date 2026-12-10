@@ -1,17 +1,55 @@
 import express from 'express';
 import dotenv from 'dotenv';
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
 import Razorpay from 'razorpay';
 import nodemailer from 'nodemailer';
+import {
+  assertHdfcConfig,
+  assertHdfcPaymentMatchesOrder,
+  checkHdfcOrderStatus,
+  fetchDocViaRest,
+  findPaymentOrder,
+  findStudentByEmailViaRest,
+  formatFirebaseAdminError,
+  generateHdfcOrderId,
+  getAdminApp,
+  getDecodedTokenFromRequest,
+  getHdfcConfig,
+  getOrderReferenceCandidates,
+  isAdminDecodedToken,
+  isFirebaseAdminAuthError,
+  isHdfcTerminalFailureStatus,
+  isHdfcUatConfig,
+  listPendingLocalOrders,
+  markHdfcPaymentFailed,
+  markHdfcPaymentSuccess,
+  maskKey,
+  resolveCollegeFee,
+  resolveSafeAppOrigin,
+  savePaymentOrderRecord,
+} from './server/hdfc';
 
-dotenv.config();
+dotenv.config({ override: process.env.NODE_ENV !== 'production' });
 
 const app = express();
 const PORT = process.env.PORT || 5000;
 
-app.use(express.json());
+app.use((req, res, next) => {
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  if (req.path.startsWith('/api/payment') || req.path.startsWith('/payment/')) {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
+  }
+  next();
+});
 
-// Initialize Razorpay instance if keys are configured
+app.use(express.json({ limit: '10mb' }));
+app.use(express.urlencoded({ limit: '10mb', extended: true }));
+
+// Optional legacy Razorpay instance if keys are configured
 const razorpayKeyId = process.env.VITE_RAZORPAY_KEY_ID || process.env.RAZORPAY_KEY_ID;
 const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET;
 
@@ -37,20 +75,19 @@ const smtpTransporter = nodemailer.createTransport({
     pass: smtpPass,
   },
   tls: {
-    rejectUnauthorized: false
-  }
+    rejectUnauthorized: false,
+  },
 });
 
-// Dynamically fetch current MAIL_FROM and company name from environment
 function getCurrentMailFrom(): string {
-  return (process.env.MAIL_FROM || 'InternMitra <mohit12cs@gmail.com>').replace(/^["']|["']$/g, '').trim();
+  return (process.env.MAIL_FROM || 'InternMitra <mohit12cs@gmail.com>')
+    .replace(/^["']|["']$/g, '')
+    .trim();
 }
 
-// Dynamically determine the portal / company name from MAIL_FROM (e.g. "InternMitra <user@gmail.com>" -> "InternMitra")
 function getDynamicCompanyName(customName?: string): string {
   if (customName && customName.trim()) return customName.trim();
   const raw = (process.env.MAIL_FROM || '').replace(/^["']|["']$/g, '').trim();
-  // Match display name before '<' or before '@'
   const match = raw.match(/^"?([^"<@]+)"?\s*</) || raw.match(/^([^<@]+)/);
   if (match && match[1].trim()) {
     return match[1].trim();
@@ -58,11 +95,54 @@ function getDynamicCompanyName(customName?: string): string {
   return process.env.VITE_APP_NAME || 'InternMitra';
 }
 
+async function sendPaymentConfirmedEmail(
+  student: any,
+  paymentId: string,
+  orderId: string,
+  amount: number
+) {
+  if (!student?.email) return { skipped: true, reason: 'missing_email' };
+  const companyName = getDynamicCompanyName();
+  const appUrl = process.env.VITE_APP_URL || 'http://localhost:5173';
+
+  const info = await smtpTransporter.sendMail({
+    from: getCurrentMailFrom(),
+    to: student.email,
+    subject: `Payment Verified & Enrollment Active - ${companyName}`,
+    html: `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 12px; overflow: hidden; background-color: #ffffff;">
+        <div style="background: linear-gradient(135deg, #4f46e5, #06b6d4); padding: 28px; text-align: center; color: #ffffff;">
+          <h1 style="margin: 0; font-size: 22px; font-weight: bold;">${companyName}</h1>
+          <p style="margin: 6px 0 0; font-size: 13px; opacity: 0.9;">Payment Confirmation & Enrollment Receipt</p>
+        </div>
+        <div style="padding: 28px; color: #334155; line-height: 1.6;">
+          <p style="font-size: 15px; font-weight: bold; color: #0f172a; margin-top: 0;">Dear ${student.fullName || 'Student'},</p>
+          <p style="font-size: 14px;">Your institutional internship fee payment of <strong>INR ${Number(amount).toLocaleString('en-IN')}</strong> has been verified via <strong>HDFC Bank SmartGateway</strong>.</p>
+          <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; margin: 18px 0; font-size: 13px;">
+            <p style="margin: 4px 0;"><strong>Order ID:</strong> ${orderId}</p>
+            <p style="margin: 4px 0;"><strong>Transaction ID:</strong> ${paymentId}</p>
+            <p style="margin: 4px 0;"><strong>College:</strong> ${student.college || 'N/A'}</p>
+            <p style="margin: 4px 0;"><strong>Internship Track:</strong> ${student.internshipDomain || 'Industry Program'}</p>
+          </div>
+          <p style="font-size: 13px; color: #475569;">You can now log in to your Student Dashboard to download your Official Offer Letter (PDF) and Verified Payment Receipt.</p>
+          <div style="text-align: center; margin: 24px 0 10px;">
+            <a href="${appUrl}/login" style="background-color: #4f46e5; color: #ffffff; padding: 12px 28px; text-decoration: none; border-radius: 8px; font-weight: bold; font-size: 14px; display: inline-block;">
+              Access Student Dashboard
+            </a>
+          </div>
+        </div>
+      </div>
+    `,
+  });
+
+  return { sent: true, messageId: info.messageId };
+}
+
 // Brand configuration endpoint
-app.get('/api/config/brand', (req, res) => {
+app.get('/api/config/brand', (_req, res) => {
   res.json({
     companyName: getDynamicCompanyName(),
-    mailFrom: getCurrentMailFrom()
+    mailFrom: getCurrentMailFrom(),
   });
 });
 
@@ -142,106 +222,701 @@ app.post('/api/send-welcome-email', async (req, res) => {
     return res.json({ success: true, messageId: info.messageId, companyName });
   } catch (err: any) {
     console.error('Error sending welcome email:', err);
-    // Don't block registration even if SMTP temporarily fails
     return res.status(500).json({ success: false, error: err.message || 'Failed to dispatch email' });
   }
 });
 
-// 2. Create Order endpoint
-app.post('/api/payment/order', async (req, res) => {
+// 2. Admin HDFC Payment Settings (GET / POST / PATCH)
+app.get('/api/admin/payment-settings', async (req, res) => {
   try {
-    const { amount, currency = 'INR', receipt, notes } = req.body;
-
-    if (!amount || amount <= 0) {
-      return res.status(400).json({ error: 'Valid amount in paise is required' });
+    const authCtx = await getDecodedTokenFromRequest(req);
+    if (!authCtx) {
+      return res.status(401).json({ error: 'Missing admin authorization token' });
+    }
+    if (!(await isAdminDecodedToken(authCtx.decoded))) {
+      return res.status(403).json({ error: 'Only admins can view payment gateway settings' });
     }
 
-    if (!razorpayInstance) {
-      const mockOrderId = `order_mock_${Date.now()}`;
-      return res.json({
-        id: mockOrderId,
-        amount: Math.round(amount),
-        currency,
-        receipt: receipt || `rcpt_${Date.now()}`,
-        status: 'created',
-        isMock: true
-      });
+    const config = await getHdfcConfig();
+    return res.json({
+      hasDatabaseConfig: config.source === 'database',
+      merchantId: config.merchantId || '',
+      paymentPageClientId: config.paymentPageClientId || 'hdfcmaster',
+      baseUrl: config.baseUrl || 'https://smartgateway.hdfcuat.bank.in',
+      apiKeyMasked: maskKey(config.apiKey || ''),
+      responseKeyMasked: maskKey(config.responseKey || ''),
+      source: config.source,
+      isUat: isHdfcUatConfig(config),
+      updatedAt: config.updatedAt,
+      updatedBy: config.updatedBy,
+    });
+  } catch (error: any) {
+    console.error('Payment settings load error:', error);
+    return res.status(500).json({
+      error: 'Unable to load payment settings',
+      details: formatFirebaseAdminError(error, 'Unknown error'),
+    });
+  }
+});
+
+async function handleSavePaymentSettings(req: express.Request, res: express.Response) {
+  try {
+    const authCtx = await getDecodedTokenFromRequest(req);
+    if (!authCtx) {
+      return res.status(401).json({ error: 'Missing admin authorization token' });
+    }
+    if (!(await isAdminDecodedToken(authCtx.decoded))) {
+      return res.status(403).json({ error: 'Only admins can update payment gateway settings' });
     }
 
-    const options = {
-      amount: Math.round(amount),
-      currency,
-      receipt: receipt || `rcpt_${Date.now()}`,
-      notes: notes || {}
+    const { merchantId, paymentPageClientId, baseUrl, apiKey, responseKey } = req.body || {};
+    if (!merchantId || typeof merchantId !== 'string' || !merchantId.trim()) {
+      return res.status(400).json({ error: 'Enter a valid HDFC Merchant ID' });
+    }
+
+    const fbAdmin = getAdminApp();
+    const settingsRef = fbAdmin.firestore().collection('privateSettings').doc('hdfc');
+    const snap = await settingsRef.get();
+    const existingData = snap.exists ? snap.data() || {} : {};
+
+    const payload: Record<string, any> = {
+      merchantId: merchantId.trim(),
+      paymentPageClientId: (paymentPageClientId || 'hdfcmaster').trim(),
+      baseUrl: (baseUrl || 'https://smartgateway.hdfcuat.bank.in').trim().replace(/\/+$/, ''),
+      updatedAt: new Date().toISOString(),
+      updatedBy: authCtx.decoded.uid,
+      updatedByEmail: authCtx.decoded.email || '',
     };
 
-    const order = await razorpayInstance.orders.create(options);
-    return res.json(order);
-  } catch (err: any) {
-    console.error('Error creating Razorpay order:', err);
-    return res.status(500).json({ error: err.message || 'Failed to create payment order' });
+    if (typeof apiKey === 'string' && apiKey.trim()) {
+      payload.apiKey = apiKey.trim();
+    } else if (existingData.apiKey) {
+      payload.apiKey = existingData.apiKey;
+    }
+
+    if (typeof responseKey === 'string' && responseKey.trim()) {
+      payload.responseKey = responseKey.trim();
+    } else if (existingData.responseKey) {
+      payload.responseKey = existingData.responseKey;
+    }
+
+    await settingsRef.set(payload, { merge: true });
+
+    return res.json({
+      status: 'success',
+      merchantId: payload.merchantId,
+      paymentPageClientId: payload.paymentPageClientId,
+      baseUrl: payload.baseUrl,
+      apiKeyMasked: maskKey(payload.apiKey || ''),
+      responseKeyMasked: maskKey(payload.responseKey || ''),
+      updatedAt: payload.updatedAt,
+      source: 'database',
+    });
+  } catch (error: any) {
+    console.error('Payment settings save error:', error);
+    return res.status(500).json({
+      error: 'Unable to save payment settings',
+      details: formatFirebaseAdminError(error, 'Unknown error'),
+    });
   }
-});
+}
 
-// 3. Verify Payment Signature
-app.post('/api/payment/verify', (req, res) => {
+app.post('/api/admin/payment-settings', handleSavePaymentSettings);
+app.patch('/api/admin/payment-settings', handleSavePaymentSettings);
+
+// 3. Create HDFC SmartGateway Payment Order & Session
+app.post('/api/payment/order', async (req, res) => {
   try {
-    const { razorpay_order_id, razorpay_payment_id, razorpay_signature } = req.body;
-
-    if (!razorpay_order_id || !razorpay_payment_id) {
-      return res.status(400).json({ error: 'Order ID and Payment ID are required' });
+    const fbAdmin = getAdminApp();
+    let authCtx: { decoded: any; rawToken: string } | null = null;
+    try {
+      authCtx = await getDecodedTokenFromRequest(req);
+    } catch {
+      return res.status(401).json({ error: 'Invalid or expired authorization token' });
     }
 
-    if (!razorpayKeySecret || !razorpay_signature) {
-      return res.json({ verified: true, mock: true });
-    }
+    const { paymentForUserId, email, studentSnapshot } = req.body || {};
+    let student: any = null;
 
-    const body = `${razorpay_order_id}|${razorpay_payment_id}`;
-    const expectedSignature = crypto
-      .createHmac('sha256', razorpayKeySecret)
-      .update(body.toString())
-      .digest('hex');
-
-    if (expectedSignature === razorpay_signature) {
-      return res.json({ verified: true });
+    if (authCtx) {
+      const targetUserId = paymentForUserId || authCtx.decoded.uid;
+      if (targetUserId !== authCtx.decoded.uid && !(await isAdminDecodedToken(authCtx.decoded))) {
+        return res.status(403).json({ error: 'You are not allowed to pay for this student' });
+      }
+      try {
+        const snap = await fbAdmin.firestore().collection('users').doc(targetUserId).get();
+        if (snap.exists) {
+          student = { uid: snap.id, ...(snap.data() || {}) };
+        }
+      } catch (err) {
+        if (!isFirebaseAdminAuthError(err)) throw err;
+        const restDoc = await fetchDocViaRest('users', targetUserId, authCtx.rawToken);
+        if (restDoc) {
+          student = { uid: restDoc.id, ...restDoc.data };
+        } else if (studentSnapshot && studentSnapshot.uid === targetUserId) {
+          student = studentSnapshot;
+        }
+      }
+    } else if (email && typeof email === 'string') {
+      const cleanEmail = email.trim().toLowerCase();
+      try {
+        const q = await fbAdmin
+          .firestore()
+          .collection('users')
+          .where('email', '==', cleanEmail)
+          .limit(1)
+          .get();
+        if (!q.empty) {
+          student = { uid: q.docs[0].id, ...(q.docs[0].data() || {}) };
+        }
+      } catch (err) {
+        if (!isFirebaseAdminAuthError(err)) throw err;
+        const restDoc = await findStudentByEmailViaRest(cleanEmail);
+        if (restDoc) {
+          student = { uid: restDoc.id, ...restDoc.data };
+        } else if (studentSnapshot && String(studentSnapshot.email || '').toLowerCase() === cleanEmail) {
+          student = studentSnapshot;
+        }
+      }
     } else {
-      return res.status(400).json({ verified: false, error: 'Invalid HMAC signature' });
+      return res.status(401).json({ error: 'Missing authorization token or student email' });
     }
+
+    if (!student) {
+      return res.status(404).json({ error: 'Student record not found' });
+    }
+
+    const isRejected = student.paymentStatus === 'rejected' || student.isPaid === false;
+    if (
+      (student.isPaid === true || student.hasPaid === true || student.paymentStatus === 'success') &&
+      !isRejected
+    ) {
+      return res.status(409).json({ error: 'Student payment is already verified' });
+    }
+
+    const amount = await resolveCollegeFee(student.college, student.paymentAmount);
+    const config = await getHdfcConfig();
+    assertHdfcConfig(config);
+
+    const orderId = generateHdfcOrderId(student.uid);
+    const cleanUid = String(student.uid || '').replace(/[^a-zA-Z0-9]/g, '');
+    const customerId = `CUST${cleanUid}`.slice(0, 36);
+    const amountStr = Number(amount).toFixed(2);
+
+    const safeOrigin = resolveSafeAppOrigin(req);
+    const returnUrl = `${safeOrigin}/payment/callback?order_id=${orderId}`;
+
+    const authHeader = 'Basic ' + Buffer.from(config.apiKey + ':').toString('base64');
+    const cleanPhone =
+      String(student.contactNumber || '')
+        .replace(/[^0-9]/g, '')
+        .slice(-10) || '9876543210';
+    const nameParts = String(student.fullName || 'Student')
+      .trim()
+      .split(/\s+/);
+    const firstName = nameParts[0] || 'Student';
+    const lastName = nameParts.slice(1).join(' ') || 'Candidate';
+
+    const sessionPayload = {
+      order_id: orderId,
+      amount: amountStr,
+      currency: 'INR',
+      customer_id: customerId,
+      customer_email: student.email || 'student@ppointern.in',
+      customer_phone: cleanPhone.length === 10 ? cleanPhone : '9876543210',
+      payment_page_client_id: config.paymentPageClientId,
+      action: 'paymentPage',
+      return_url: returnUrl,
+      description: 'Internship Registration Fee',
+      first_name: firstName,
+      last_name: lastName,
+    };
+
+    const sessionEndpoint = `${config.baseUrl}/session`;
+    const response = await fetch(sessionEndpoint, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-merchantid': config.merchantId,
+        Authorization: authHeader,
+      },
+      body: JSON.stringify(sessionPayload),
+    });
+
+    const responseText = await response.text();
+    let sessionData: any;
+    try {
+      sessionData = JSON.parse(responseText);
+    } catch {
+      throw new Error(
+        `HDFC Gateway returned invalid response (${response.status}): ${responseText.slice(0, 200)}`
+      );
+    }
+
+    if (!response.ok) {
+      console.error('HDFC Session Error:', response.status, sessionData);
+      throw new Error(
+        sessionData?.error_message ||
+          sessionData?.message ||
+          sessionData?.details ||
+          'Failed to create payment session with HDFC'
+      );
+    }
+
+    const paymentUrl = sessionData.payment_links?.web || null;
+    const createdAt = new Date().toISOString();
+
+    await savePaymentOrderRecord({
+      userId: student.uid,
+      studentName: student.fullName || '',
+      studentEmail: student.email || '',
+      college: student.college || '',
+      amount,
+      amountPaise: Math.round(amount * 100),
+      currency: 'INR',
+      status: 'created',
+      gateway: 'hdfc',
+      orderId,
+      hdfcOrderId: orderId,
+      hdfcSessionId: sessionData.id || null,
+      razorpayOrderId: orderId,
+      paymentUrl,
+      sessionData,
+      requestedBy: authCtx?.decoded?.uid || student.uid,
+      createdAt,
+    });
+
+    return res.json({
+      status: 'success',
+      id: orderId,
+      orderId,
+      amount,
+      currency: 'INR',
+      paymentUrl,
+      sdkPayload: sessionData.sdk_payload || null,
+    });
   } catch (err: any) {
-    console.error('Error verifying payment signature:', err);
-    return res.status(500).json({ error: err.message || 'Internal verification error' });
+    console.error('HDFC Order Error:', err);
+    return res.status(err?.statusCode || 500).json({
+      error: 'Error creating HDFC payment order',
+      details: formatFirebaseAdminError(err, err?.description || 'Unknown error'),
+    });
   }
 });
 
-// 4. Sync Payments Endpoint (fetches last 100 payments)
-app.get('/api/payment/sync', async (req, res) => {
+// 4. HDFC SmartGateway Browser Return Callback (GET & POST)
+app.all('/payment/callback', async (req, res) => {
   try {
-    const count = Number(req.query.count) || 100;
-    if (razorpayInstance) {
-      const response = await razorpayInstance.payments.all({ count });
-      return res.json({
-        success: true,
-        count: response.items.length,
-        items: response.items,
-        timestamp: new Date().toISOString()
+    const body = req.body || {};
+    const query = req.query || {};
+
+    const callbackReferences = [body.order_id, body.orderId, query.order_id, query.orderId]
+      .flatMap((value) => (Array.isArray(value) ? value : [value]))
+      .filter((value): value is string => typeof value === 'string' && Boolean(value));
+
+    const orderId =
+      callbackReferences
+        .map((value) =>
+          getOrderReferenceCandidates(value).find((candidate) => /^IM[A-Z0-9]{8,}$/i.test(candidate))
+        )
+        .find(Boolean) || callbackReferences[0];
+
+    const status = body.status || query.status;
+    const statusId = body.status_id || query.status_id;
+
+    const params = new URLSearchParams();
+    if (orderId) params.set('order_id', String(orderId).replace(/[^a-zA-Z0-9_-]/g, ''));
+    if (status) params.set('status', String(status).slice(0, 40));
+    if (statusId) params.set('status_id', String(statusId).slice(0, 20));
+
+    if (orderId) {
+      try {
+        const orderSnap = await findPaymentOrder(String(orderId));
+        if (orderSnap) {
+          const orderData = orderSnap.data;
+          const resolvedOrderId = orderData.orderId || orderData.hdfcOrderId || orderSnap.id;
+          if (orderData.status !== 'success') {
+            const hdfcConfig = await getHdfcConfig();
+            const hdfcOrder = await checkHdfcOrderStatus(hdfcConfig, String(resolvedOrderId));
+            if (String(hdfcOrder?.status || '').toUpperCase() === 'CHARGED') {
+              assertHdfcPaymentMatchesOrder(orderData, hdfcOrder);
+              const verifiedPaymentId = String(hdfcOrder.id || hdfcOrder.txn_id || resolvedOrderId);
+              const paymentObj = {
+                id: verifiedPaymentId,
+                order_id: resolvedOrderId,
+                amount: hdfcOrder.amount || orderData.amount,
+                currency: hdfcOrder.currency || 'INR',
+                ...hdfcOrder,
+              };
+              await markHdfcPaymentSuccess(
+                orderData,
+                paymentObj,
+                'hdfc_browser_callback',
+                sendPaymentConfirmedEmail
+              );
+              console.log(`[Payment Callback] Proactively reconciled order ${resolvedOrderId} as SUCCESS`);
+            } else {
+              await markHdfcPaymentFailed(orderData, hdfcOrder, 'hdfc_browser_callback');
+            }
+          }
+        }
+      } catch (verErr) {
+        console.warn('[Payment Callback] Proactive verification attempt failed:', verErr);
+      }
+    }
+
+    const redirectUrl = `/payment/verify?${params.toString()}`;
+    const escapedRedirectUrl = redirectUrl.replace(/&/g, '&amp;').replace(/"/g, '&quot;');
+
+    if (req.xhr || req.headers.accept?.includes('application/json')) {
+      return res.json({ status: 'ok', redirectUrl, orderId });
+    }
+
+    res.setHeader('Location', redirectUrl);
+    return res.status(303).send(`<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="refresh" content="0;url=${escapedRedirectUrl}" />
+    <title>Redirecting to Payment Verification...</title>
+  </head>
+  <body style="font-family:sans-serif;text-align:center;padding:40px;color:#1e293b;">
+    <h2>Processing Payment...</h2>
+    <p>Please wait while we redirect you to payment verification.</p>
+    <p><a href="${escapedRedirectUrl}">Click here if you are not redirected automatically</a></p>
+    <script>
+      try {
+        if (window.top && window.top !== window) {
+          window.top.location.href = ${JSON.stringify(redirectUrl)};
+        } else {
+          window.location.replace(${JSON.stringify(redirectUrl)});
+        }
+      } catch (e) {
+        window.location.href = ${JSON.stringify(redirectUrl)};
+      }
+    </script>
+  </body>
+</html>`);
+  } catch (error) {
+    console.error('[Payment Callback Error]:', error);
+    return res.redirect(303, '/payment/verify');
+  }
+});
+
+// 5. Verify Payment Endpoint (HDFC SmartGateway primary + legacy Razorpay fallback)
+app.post('/api/payment/verify', async (req, res) => {
+  try {
+    let authCtx: { decoded: any; rawToken: string } | null = null;
+    try {
+      authCtx = await getDecodedTokenFromRequest(req);
+    } catch {
+      // Allow unauthenticated bank verification after redirect if HDFC confirms CHARGED
+    }
+
+    const body = req.body || {};
+    const orderReference =
+      body.order_id ||
+      body.orderId ||
+      body.hdfc_order_id ||
+      body.txn_id ||
+      body.transaction_id ||
+      body.razorpay_order_id ||
+      body.id;
+    const paymentId = body.payment_id || body.paymentId || body.razorpay_payment_id;
+
+    // Legacy Razorpay direct check
+    if (body.razorpay_order_id && body.razorpay_payment_id && body.razorpay_signature && !String(orderReference || '').startsWith('IM')) {
+      if (!razorpayKeySecret) {
+        return res.json({ verified: true, status: 'success', mock: true });
+      }
+      const expectedSignature = crypto
+        .createHmac('sha256', razorpayKeySecret)
+        .update(`${body.razorpay_order_id}|${body.razorpay_payment_id}`)
+        .digest('hex');
+
+      if (expectedSignature === body.razorpay_signature) {
+        return res.json({ verified: true, status: 'success' });
+      }
+      return res.status(400).json({ verified: false, status: 'failure', error: 'Invalid HMAC signature' });
+    }
+
+    if (!orderReference) {
+      return res.status(400).json({
+        status: 'failure',
+        message: 'Missing order identifier for verification',
       });
     }
 
+    const orderSnap = await findPaymentOrder(String(orderReference));
+    if (!orderSnap) {
+      return res.status(404).json({ status: 'failure', message: 'Payment order not found' });
+    }
+
+    const orderData = orderSnap.data;
+    const orderId = orderData.orderId || orderData.hdfcOrderId || orderSnap.id;
+
+    if (authCtx) {
+      const isOwnPayment = orderData.userId === authCtx.decoded.uid;
+      const isAdmin = await isAdminDecodedToken(authCtx.decoded);
+      if (!isOwnPayment && !isAdmin) {
+        return res.status(403).json({
+          status: 'failure',
+          message: 'You are not allowed to verify this payment',
+        });
+      }
+    }
+
+    if (orderData.status === 'success') {
+      return res.json({
+        status: 'success',
+        persistedByServer: orderSnap.fromFirestore,
+        userId: orderData.userId,
+        studentName: orderData.studentName || '',
+        studentEmail: orderData.studentEmail || '',
+        college: orderData.college || '',
+        orderId,
+        paymentId: orderData.paymentId || orderData.hdfcPaymentId || orderData.razorpayPaymentId || orderId,
+        amount: orderData.amount,
+        amountFormatted: Number(orderData.amount || 0).toFixed(2),
+        currency: orderData.currency || 'INR',
+        gatewayStatus: orderData.gatewayStatus || 'CHARGED',
+        message: 'Payment verified successfully with HDFC Bank SmartGateway.',
+      });
+    }
+
+    const hdfcConfig = await getHdfcConfig();
+    const hdfcOrder = await checkHdfcOrderStatus(hdfcConfig, orderId);
+    const status = String(hdfcOrder?.status || '').toUpperCase();
+
+    if (status !== 'CHARGED') {
+      await markHdfcPaymentFailed(orderData, hdfcOrder, authCtx?.decoded?.uid || 'hdfc_callback');
+      return res.status(400).json({
+        status: 'failure',
+        orderId,
+        amount: orderData.amount,
+        amountFormatted: Number(orderData.amount || 0).toFixed(2),
+        currency: orderData.currency || 'INR',
+        message: `Payment status is ${status || 'PENDING'}. Payment not yet charged.`,
+        gatewayStatus: status,
+      });
+    }
+
+    assertHdfcPaymentMatchesOrder(orderData, hdfcOrder);
+
+    const verifiedPaymentId = String(hdfcOrder.id || hdfcOrder.txn_id || paymentId || orderId);
+    const paymentObj = {
+      id: verifiedPaymentId,
+      order_id: orderId,
+      amount: hdfcOrder.amount || orderData.amount,
+      currency: hdfcOrder.currency || 'INR',
+      ...hdfcOrder,
+    };
+
+    const result = await markHdfcPaymentSuccess(
+      orderData,
+      paymentObj,
+      authCtx?.decoded?.uid || 'hdfc_callback',
+      sendPaymentConfirmedEmail
+    );
+
+    return res.json({
+      status: 'success',
+      persistedByServer: result.persistedByServer,
+      userId: orderData.userId,
+      studentName: orderData.studentName || '',
+      studentEmail: orderData.studentEmail || '',
+      college: orderData.college || '',
+      orderId: hdfcOrder.order_id || orderId,
+      paymentId: verifiedPaymentId,
+      amount: hdfcOrder.amount || orderData.amount,
+      amountFormatted: Number(hdfcOrder.amount || orderData.amount || 0).toFixed(2),
+      currency: hdfcOrder.currency || 'INR',
+      gatewayStatus: 'CHARGED',
+      message: 'Payment verified successfully with HDFC Bank SmartGateway.',
+      email: result.emailResult,
+      emailError: result.emailError,
+    });
+  } catch (err: any) {
+    console.error('Error verifying payment:', err);
+    return res.status(err?.statusCode || 500).json({
+      status: 'failure',
+      message: formatFirebaseAdminError(err, 'Internal verification error'),
+    });
+  }
+});
+
+// 6. HDFC SmartGateway Webhook
+app.post('/api/payment/webhook', async (req, res) => {
+  try {
+    const payload = req.body || {};
+    const hdfcOrderId =
+      payload.order_id ||
+      payload.orderId ||
+      payload.content?.order?.order_id ||
+      payload.data?.order_id ||
+      payload.data?.orderId;
+
+    if (!hdfcOrderId) {
+      return res.json({ status: 'unhandled_event' });
+    }
+
+    const orderSnap = await findPaymentOrder(String(hdfcOrderId));
+    if (!orderSnap) {
+      return res.json({ status: 'ignored', reason: 'order_not_found' });
+    }
+
+    const orderData = orderSnap.data;
+    const orderId = orderData.orderId || orderData.hdfcOrderId || orderSnap.id;
+
+    if (orderData.status === 'success') {
+      return res.json({ status: 'already_verified' });
+    }
+
+    const hdfcConfig = await getHdfcConfig();
+    const hdfcOrder = await checkHdfcOrderStatus(hdfcConfig, orderId);
+
+    if (String(hdfcOrder?.status || '').toUpperCase() === 'CHARGED') {
+      assertHdfcPaymentMatchesOrder(orderData, hdfcOrder);
+      const paymentObj = {
+        id: hdfcOrder.id || hdfcOrder.txn_id || orderId,
+        order_id: orderId,
+        amount: hdfcOrder.amount || orderData.amount,
+        currency: hdfcOrder.currency || 'INR',
+        ...hdfcOrder,
+      };
+      const result = await markHdfcPaymentSuccess(
+        orderData,
+        paymentObj,
+        'hdfc_webhook',
+        sendPaymentConfirmedEmail
+      );
+      return res.json({ status: 'success', result });
+    }
+
+    await markHdfcPaymentFailed(orderData, hdfcOrder, 'hdfc_webhook');
+    return res.json({ status: 'pending_or_failed', gatewayStatus: hdfcOrder?.status });
+  } catch (err: any) {
+    console.error('Webhook processing error:', err);
+    return res.status(500).json({
+      error: 'Webhook processing failed',
+      details: formatFirebaseAdminError(err, 'Unknown error'),
+    });
+  }
+});
+
+// 7. Reconcile / Sync Payments Endpoint
+async function reconcilePendingOrders(limitCount: number, verifiedBy: string) {
+  const hdfcConfig = await getHdfcConfig();
+  let ordersToCheck: Array<Record<string, any>> = [];
+
+  try {
+    const fbAdmin = getAdminApp();
+    const snapshot = await fbAdmin
+      .firestore()
+      .collection('paymentOrders')
+      .orderBy('createdAt', 'desc')
+      .limit(limitCount)
+      .get();
+    ordersToCheck = snapshot.docs.map((d) => ({ id: d.id, ...d.data() }));
+  } catch (err) {
+    if (!isFirebaseAdminAuthError(err)) throw err;
+    ordersToCheck = await listPendingLocalOrders();
+  }
+
+  let checked = 0;
+  let updated = 0;
+  const syncedItems: any[] = [];
+  const failures: { orderId: string; message: string }[] = [];
+
+  for (const orderData of ordersToCheck) {
+    checked += 1;
+    const orderStatus = String(orderData.status || 'created');
+    if (orderStatus === 'success' || orderStatus === 'failed' || orderStatus === 'expired') {
+      continue;
+    }
+
+    const orderId = orderData.orderId || orderData.hdfcOrderId || orderData.id;
+    try {
+      const hdfcOrder = await checkHdfcOrderStatus(hdfcConfig, orderId);
+      const status = String(hdfcOrder?.status || '').toUpperCase();
+
+      if (status === 'CHARGED') {
+        assertHdfcPaymentMatchesOrder(orderData, hdfcOrder);
+        const paymentObj = {
+          id: hdfcOrder.id || hdfcOrder.txn_id || orderId,
+          order_id: orderId,
+          amount: hdfcOrder.amount || orderData.amount,
+          currency: hdfcOrder.currency || 'INR',
+          ...hdfcOrder,
+        };
+        await markHdfcPaymentSuccess(orderData, paymentObj, verifiedBy, sendPaymentConfirmedEmail);
+        updated += 1;
+        syncedItems.push(paymentObj);
+      } else if (isHdfcTerminalFailureStatus(status)) {
+        await markHdfcPaymentFailed(orderData, hdfcOrder, verifiedBy);
+      }
+    } catch (error: any) {
+      failures.push({
+        orderId,
+        message: error?.message || 'Unknown reconciliation error',
+      });
+    }
+  }
+
+  return { checked, updated, syncedItems, failures };
+}
+
+app.post('/api/payment/reconcile', async (req, res) => {
+  try {
+    const authCtx = await getDecodedTokenFromRequest(req);
+    if (!authCtx || !(await isAdminDecodedToken(authCtx.decoded))) {
+      return res.status(403).json({ error: 'Only admins can reconcile payments' });
+    }
+
+    const result = await reconcilePendingOrders(100, authCtx.decoded.uid);
+    return res.json({ status: 'success', ...result });
+  } catch (err: any) {
+    console.error('Payment reconcile error:', err);
+    return res.status(err?.statusCode || 500).json({
+      status: 'error',
+      message: formatFirebaseAdminError(err, 'Unable to reconcile payments'),
+    });
+  }
+});
+
+app.get('/api/payment/sync', async (req, res) => {
+  try {
+    const count = Math.min(Number(req.query.count) || 100, 100);
+    const result = await reconcilePendingOrders(count, 'admin_sync');
+
+    let razorpayItems: any[] = [];
+    if (razorpayInstance) {
+      try {
+        const response = await razorpayInstance.payments.all({ count });
+        razorpayItems = response.items || [];
+      } catch {
+        // Optional legacy Razorpay sync
+      }
+    }
+
+    const items = [...result.syncedItems, ...razorpayItems];
     return res.json({
       success: true,
-      count: 0,
-      items: [],
-      mock: true,
-      message: 'Razorpay keys not live; mock sync active',
-      timestamp: new Date().toISOString()
+      status: 'success',
+      checked: result.checked,
+      updated: result.updated,
+      count: items.length,
+      items,
+      failures: result.failures,
+      timestamp: new Date().toISOString(),
     });
   } catch (err: any) {
     console.error('Payment sync error:', err);
-    return res.status(500).json({ error: err.message || 'Failed to sync payments' });
+    return res.status(500).json({ error: err?.message || 'Failed to sync payments' });
   }
 });
 
-// 5. Admin Change Student Password & Dispatch Notification
+// 8. Admin Change Student Password & Dispatch Notification
 app.post('/api/admin/change-student-password', async (req, res) => {
   try {
     const { studentEmail, studentName, newPassword } = req.body;
@@ -254,7 +929,6 @@ app.post('/api/admin/change-student-password', async (req, res) => {
       return res.status(400).json({ error: 'Password must be at least 6 characters long' });
     }
 
-    // Send email notification to student with their updated password
     const companyName = getDynamicCompanyName(req.body.companyName);
     try {
       await smtpTransporter.sendMail({
@@ -285,7 +959,7 @@ app.post('/api/admin/change-student-password', async (req, res) => {
               <p style="margin: 0;">© ${new Date().getFullYear()} ${companyName}. All rights reserved.</p>
             </div>
           </div>
-        `
+        `,
       });
     } catch (mailErr) {
       console.warn('Password change email dispatch warning:', mailErr);
@@ -298,15 +972,29 @@ app.post('/api/admin/change-student-password', async (req, res) => {
   }
 });
 
-// 6. Health check
-app.get('/api/health', (req, res) => {
+// 9. Health check
+app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', service: 'internship-portal-api', timestamp: new Date().toISOString() });
 });
+
+// Serve built SPA in standalone production mode
+if (!process.env.VITE_DEV_MIDDLEWARE && process.env.NODE_ENV === 'production') {
+  const distPath = path.join(process.cwd(), 'dist');
+  if (fs.existsSync(distPath)) {
+    app.use(express.static(distPath));
+    app.get('/{*splat}', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+}
 
 export default app;
 
 if (process.env.NODE_ENV !== 'test' && !process.env.VITE_DEV_MIDDLEWARE) {
   app.listen(PORT, () => {
     console.log(`Backend server listening on port ${PORT}`);
+    console.log(
+      `[HDFC mode] ${/(?:hdfcuat|sandbox)/i.test(String(process.env.HDFC_BASE_URL || 'https://smartgateway.hdfcuat.bank.in')) ? 'UAT' : 'LIVE'}`
+    );
   });
 }

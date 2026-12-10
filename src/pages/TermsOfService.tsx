@@ -37,7 +37,7 @@ export const TermsOfService: React.FC = () => {
           <div>
             <h2 className="text-base font-bold text-slate-900 mb-2">3. College-Specific Fees & Refunds</h2>
             <p>
-              Registration fees vary dynamically based on institutional MoUs signed between colleges and Patliputra University (PPU). Payments completed via Razorpay are confirmed with an instant digital receipt. Refunds are governed by academic batch cancellation guidelines prior to capstone mentor allocation.
+              Registration fees vary dynamically based on institutional MoUs signed between colleges and Patliputra University (PPU). Payments completed via HDFC Bank SmartGateway are confirmed with an instant digital receipt. Refunds are governed by academic batch cancellation guidelines prior to capstone mentor allocation.
             </p>
           </div>
 

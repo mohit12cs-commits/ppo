@@ -19,6 +19,7 @@ import TermsOfService from './pages/TermsOfService';
 
 // Student Protected Pages
 import Payment from './pages/Payment';
+import PaymentVerify from './pages/PaymentVerify';
 import StudentDashboard from './pages/student/StudentDashboard';
 
 // Admin Protected Pages
@@ -62,6 +63,7 @@ export function App() {
               <Route path="/privacy" element={<PrivacyPolicy />} />
               <Route path="/terms" element={<TermsOfService />} />
               <Route path="/payment" element={<Payment />} />
+              <Route path="/payment/verify" element={<PaymentVerify />} />
               <Route
                 path="/dashboard"
                 element={

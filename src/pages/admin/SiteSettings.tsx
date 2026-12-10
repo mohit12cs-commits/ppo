@@ -1,58 +1,74 @@
 import React, { useState, useEffect } from 'react';
-import { db } from '../../lib/firebase';
+import { auth, db } from '../../lib/firebase';
 import { doc, getDoc, setDoc } from 'firebase/firestore';
-import { SiteSettings as SiteSettingsType, RazorpaySettings } from '../../types';
-import { DEFAULT_SITE_SETTINGS, DEFAULT_RAZORPAY_SETTINGS } from '../../lib/constants';
-import { 
-  Settings, 
-  Save, 
-  Phone, 
-  Mail, 
-  MapPin, 
-  Clock, 
-  BarChart3, 
-  HelpCircle, 
-  MessageSquareQuote, 
-  Plus, 
-  Trash2, 
+import { SiteSettings as SiteSettingsType, HdfcSettings } from '../../types';
+import { DEFAULT_SITE_SETTINGS } from '../../lib/constants';
+import {
+  Save,
+  Phone,
+  BarChart3,
+  HelpCircle,
+  Plus,
+  Trash2,
   CheckCircle2,
-  Sparkles,
   CreditCard,
   Key,
   Lock,
   Eye,
   EyeOff,
   ShieldCheck,
-  Building2
+  KeyRound
 } from 'lucide-react';
 
 export default function SiteSettings() {
   const [settings, setSettings] = useState<SiteSettingsType>(DEFAULT_SITE_SETTINGS as SiteSettingsType);
-  const [razorpay, setRazorpay] = useState<RazorpaySettings>(DEFAULT_RAZORPAY_SETTINGS as RazorpaySettings);
-  const [showSecret, setShowSecret] = useState(false);
+
+  // HDFC SmartGateway Settings State
+  const [hdfcMeta, setHdfcMeta] = useState<HdfcSettings | null>(null);
+  const [merchantId, setMerchantId] = useState('SG6619');
+  const [paymentPageClientId, setPaymentPageClientId] = useState('hdfcmaster');
+  const [baseUrl, setBaseUrl] = useState('https://smartgateway.hdfcuat.bank.in');
+  const [apiKey, setApiKey] = useState('');
+  const [responseKey, setResponseKey] = useState('');
+  const [showApiKey, setShowApiKey] = useState(false);
+  const [showResponseKey, setShowResponseKey] = useState(false);
+  const [savingHdfc, setSavingHdfc] = useState(false);
+  const [hdfcMessage, setHdfcMessage] = useState<string | null>(null);
+  const [hdfcError, setHdfcError] = useState<string | null>(null);
+
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
 
+  const fetchHdfcSettings = async () => {
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) return;
+      const response = await fetch('/api/admin/payment-settings', {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!response.ok) return;
+      const data = (await response.json()) as HdfcSettings;
+      setHdfcMeta(data);
+      if (data.merchantId) setMerchantId(data.merchantId);
+      if (data.paymentPageClientId) setPaymentPageClientId(data.paymentPageClientId);
+      if (data.baseUrl) setBaseUrl(data.baseUrl);
+    } catch (err) {
+      console.warn('Error fetching HDFC gateway settings:', err);
+    }
+  };
+
   useEffect(() => {
     async function fetchSettings() {
       try {
-        const [sDoc, rzpDoc] = await Promise.all([
+        const [sDoc] = await Promise.all([
           getDoc(doc(db, 'settings', 'general')),
-          getDoc(doc(db, 'settings', 'razorpay'))
+          fetchHdfcSettings(),
         ]);
 
         if (sDoc.exists()) {
           const sData = sDoc.data() as SiteSettingsType;
           setSettings({ ...DEFAULT_SITE_SETTINGS, ...sData } as SiteSettingsType);
-          if (sData.razorpay) {
-            setRazorpay({ ...DEFAULT_RAZORPAY_SETTINGS, ...sData.razorpay } as RazorpaySettings);
-          }
-        }
-
-        if (rzpDoc.exists()) {
-          const rzpData = rzpDoc.data() as RazorpaySettings;
-          setRazorpay(prev => ({ ...prev, ...rzpData }));
         }
       } catch (err) {
         console.warn('Error fetching settings, using baseline:', err);
@@ -63,30 +79,56 @@ export default function SiteSettings() {
     fetchSettings();
   }, []);
 
+  const handleSaveHdfcSettings = async () => {
+    setSavingHdfc(true);
+    setHdfcMessage(null);
+    setHdfcError(null);
+
+    try {
+      const token = await auth.currentUser?.getIdToken();
+      if (!token) {
+        throw new Error('Admin session expired. Please login again.');
+      }
+
+      const response = await fetch('/api/admin/payment-settings', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          merchantId: merchantId.trim(),
+          paymentPageClientId: paymentPageClientId.trim(),
+          baseUrl: baseUrl.trim(),
+          apiKey: apiKey.trim(),
+          responseKey: responseKey.trim(),
+        }),
+      });
+
+      const data = await response.json();
+      if (!response.ok) {
+        throw new Error(data?.details || data?.error || 'Unable to save HDFC settings');
+      }
+
+      setApiKey('');
+      setResponseKey('');
+      setHdfcMessage('HDFC SmartGateway settings updated successfully.');
+      await fetchHdfcSettings();
+    } catch (err: any) {
+      console.error('HDFC settings save error:', err);
+      setHdfcError(err?.message || 'Unable to save HDFC settings');
+    } finally {
+      setSavingHdfc(false);
+    }
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
     setSaveSuccess(false);
 
     try {
-      const nowIso = new Date().toISOString();
-      const updatedRazorpay: RazorpaySettings = {
-        ...razorpay,
-        updatedAt: nowIso,
-        updatedBy: 'Admin Console'
-      };
-
-      const updatedSettings: SiteSettingsType = {
-        ...settings,
-        razorpay: updatedRazorpay
-      };
-
-      // 1. Save general settings document
-      await setDoc(doc(db, 'settings', 'general'), updatedSettings, { merge: true });
-
-      // 2. Save dedicated razorpay settings document
-      await setDoc(doc(db, 'settings', 'razorpay'), updatedRazorpay, { merge: true });
-
+      await setDoc(doc(db, 'settings', 'general'), settings, { merge: true });
       setSaveSuccess(true);
       setTimeout(() => setSaveSuccess(false), 3500);
     } catch (err) {
@@ -97,23 +139,22 @@ export default function SiteSettings() {
     }
   };
 
-  // FAQ helpers
   const handleAddFaq = () => {
-    setSettings(prev => ({
+    setSettings((prev) => ({
       ...prev,
-      faqs: [...prev.faqs, { q: 'New Question', a: 'Detailed answer here...', category: 'General' }]
+      faqs: [...prev.faqs, { q: 'New Question', a: 'Detailed answer here...', category: 'General' }],
     }));
   };
 
   const handleRemoveFaq = (index: number) => {
-    setSettings(prev => ({
+    setSettings((prev) => ({
       ...prev,
-      faqs: prev.faqs.filter((_, i) => i !== index)
+      faqs: prev.faqs.filter((_, i) => i !== index),
     }));
   };
 
   const handleFaqChange = (index: number, field: 'q' | 'a', value: string) => {
-    setSettings(prev => {
+    setSettings((prev) => {
       const updated = [...prev.faqs];
       updated[index] = { ...updated[index], [field]: value };
       return { ...prev, faqs: updated };
@@ -138,165 +179,196 @@ export default function SiteSettings() {
             Site Settings & Gateway Configuration
           </h1>
           <p className="text-xs text-slate-500 mt-0.5">
-            Manage Razorpay API keys, Patliputra University branding, support contacts, and public metrics
+            Manage HDFC SmartGateway credentials, Patliputra University branding, support contacts, and public metrics
           </p>
         </div>
 
         {saveSuccess && (
           <div className="px-3.5 py-2 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 text-xs font-semibold flex items-center gap-1.5 shadow-xs">
             <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-            <span>Settings & Razorpay keys saved to database!</span>
+            <span>Site settings saved to database!</span>
           </div>
         )}
       </div>
 
-      <form onSubmit={handleSave} className="space-y-8 text-xs">
-
-        {/* 1. RAZORPAY PAYMENT GATEWAY INTEGRATION */}
-        <div className="bg-white border border-slate-200 rounded-3xl p-6 shadow-xs relative overflow-hidden">
-          <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-100 mb-5 gap-3">
-            <div className="flex items-center gap-3">
-              <div className="w-10 h-10 rounded-2xl bg-indigo-50 border border-indigo-100 text-indigo-600 flex items-center justify-center shrink-0">
-                <CreditCard className="w-5 h-5" />
-              </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <h3 className="text-sm font-bold text-slate-900">
-                    Razorpay Payment Gateway API Keys
-                  </h3>
-                  <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
-                    razorpay.keyId 
-                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' 
-                      : 'bg-amber-50 text-amber-700 border border-amber-200'
-                  }`}>
-                    {razorpay.keyId ? 'Keys Configured in DB' : 'Sandbox Simulation'}
-                  </span>
-                </div>
-                <p className="text-[11px] text-slate-400 mt-0.5">
-                  Configure real Razorpay credentials directly in the Firestore database for student fees
-                </p>
-              </div>
+      {/* 1. HDFC SMARTGATEWAY CONFIGURATION */}
+      <div className="bg-white border border-slate-200 rounded-3xl p-6 shadow-xs relative overflow-hidden text-xs">
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-4 border-b border-slate-100 mb-5 gap-3">
+          <div className="flex items-center gap-3">
+            <div className="w-10 h-10 rounded-2xl bg-indigo-50 border border-indigo-100 text-indigo-600 flex items-center justify-center shrink-0">
+              <CreditCard className="w-5 h-5" />
             </div>
-
-            <div className="flex items-center gap-2.5 self-start sm:self-auto bg-slate-50 px-3 py-1.5 rounded-2xl border border-slate-200/80">
-              <span className="text-[11px] font-bold text-slate-700">
-                {razorpay.enabled ? 'Live Gateway Active' : 'Gateway Disabled'}
-              </span>
-              <button
-                type="button"
-                onClick={() => setRazorpay(prev => ({ ...prev, enabled: !prev.enabled }))}
-                className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none ${
-                  razorpay.enabled ? 'bg-indigo-600' : 'bg-slate-300'
-                }`}
-              >
+            <div>
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-bold text-slate-900">
+                  HDFC Bank SmartGateway Settings
+                </h3>
                 <span
-                  className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${
-                    razorpay.enabled ? 'translate-x-5' : 'translate-x-0'
+                  className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                    hdfcMeta?.isUat
+                      ? 'bg-amber-50 text-amber-700 border border-amber-200'
+                      : 'bg-emerald-50 text-emerald-700 border border-emerald-200'
                   }`}
-                />
-              </button>
+                >
+                  {hdfcMeta?.isUat ? 'UAT Sandbox Active' : 'Live Gateway Active'}
+                </span>
+              </div>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                Configure HDFC Bank SmartGateway credentials stored securely on server / privateSettings
+              </p>
             </div>
           </div>
 
-          <div className="space-y-4">
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1">
-                  Razorpay Key ID *
-                </label>
-                <div className="relative">
-                  <Key className="w-4 h-4 absolute left-3 top-3 text-slate-400" />
-                  <input
-                    type="text"
-                    value={razorpay.keyId}
-                    onChange={(e) => setRazorpay(prev => ({ ...prev, keyId: e.target.value.trim() }))}
-                    placeholder="rzp_live_... or rzp_test_..."
-                    className="w-full pl-9 pr-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-mono text-xs focus:bg-white focus:ring-2 focus:ring-indigo-500"
-                  />
-                </div>
-                <p className="text-[10px] text-slate-400 mt-1">
-                  Find your Key ID in Razorpay Dashboard → Settings → API Keys.
-                </p>
-              </div>
-
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1">
-                  Razorpay Key Secret (Stored Securely in DB)
-                </label>
-                <div className="relative">
-                  <Lock className="w-4 h-4 absolute left-3 top-3 text-slate-400" />
-                  <input
-                    type={showSecret ? "text" : "password"}
-                    value={razorpay.keySecret || ''}
-                    onChange={(e) => setRazorpay(prev => ({ ...prev, keySecret: e.target.value.trim() }))}
-                    placeholder="Enter Razorpay Secret Key"
-                    className="w-full pl-9 pr-10 py-2 bg-slate-50 border border-slate-200 rounded-xl font-mono text-xs focus:bg-white focus:ring-2 focus:ring-indigo-500"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setShowSecret(!showSecret)}
-                    className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-600"
-                  >
-                    {showSecret ? <EyeOff size={16} /> : <Eye size={16} />}
-                  </button>
-                </div>
-                <p className="text-[10px] text-slate-400 mt-1">
-                  Managed exclusively through database permissions without client local storage.
-                </p>
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1">
-                  Gateway Mode
-                </label>
-                <select
-                  value={razorpay.mode}
-                  onChange={(e) => setRazorpay(prev => ({ ...prev, mode: e.target.value as 'live' | 'test' }))}
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-medium"
-                >
-                  <option value="live">Live Production Mode</option>
-                  <option value="test">Test / Sandbox Mode</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1">
-                  Merchant Account Name on Checkout
-                </label>
-                <input
-                  type="text"
-                  value={razorpay.accountName}
-                  onChange={(e) => setRazorpay(prev => ({ ...prev, accountName: e.target.value }))}
-                  placeholder="e.g. Patliputra University (PPU)"
-                  className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-medium"
-                />
-              </div>
-
-              <div>
-                <label className="block font-semibold text-slate-700 mb-1">
-                  Payment Theme Color
-                </label>
-                <div className="flex items-center gap-2">
-                  <input
-                    type="color"
-                    value={razorpay.themeColor || '#4f46e5'}
-                    onChange={(e) => setRazorpay(prev => ({ ...prev, themeColor: e.target.value }))}
-                    className="w-9 h-9 p-0.5 rounded-xl border border-slate-200 cursor-pointer bg-white"
-                  />
-                  <input
-                    type="text"
-                    value={razorpay.themeColor || '#4f46e5'}
-                    onChange={(e) => setRazorpay(prev => ({ ...prev, themeColor: e.target.value }))}
-                    className="flex-1 px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-mono text-xs uppercase"
-                  />
-                </div>
-              </div>
-            </div>
+          <div className="rounded-xl border border-emerald-100 bg-emerald-50 px-3 py-1.5 text-emerald-700 flex items-center gap-1.5 self-start sm:self-auto">
+            <ShieldCheck className="w-4 h-4" />
+            <span className="text-[10px] font-extrabold uppercase tracking-wider">Bank Certified</span>
           </div>
         </div>
 
+        <div className="space-y-4">
+          <div className="rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-[11px] font-semibold text-amber-900">
+            UAT/sandbox credentials are for testing only. Switch to your HDFC live Merchant ID, API key, client ID, and live gateway URL (<code>https://smartgateway.hdfcbank.com</code>) when accepting live production payments.
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                HDFC Merchant ID (MID) *
+              </label>
+              <input
+                type="text"
+                value={merchantId}
+                onChange={(e) => setMerchantId(e.target.value)}
+                placeholder="e.g. SG6619"
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-mono text-xs focus:bg-white focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Payment Page Client ID *
+              </label>
+              <input
+                type="text"
+                value={paymentPageClientId}
+                onChange={(e) => setPaymentPageClientId(e.target.value)}
+                placeholder="e.g. hdfcmaster (UAT) or your MID (Live)"
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-mono text-xs focus:bg-white focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+
+            <div className="sm:col-span-2">
+              <label className="block font-semibold text-slate-700 mb-1">
+                Gateway Base URL *
+              </label>
+              <input
+                type="text"
+                value={baseUrl}
+                onChange={(e) => setBaseUrl(e.target.value)}
+                placeholder="https://smartgateway.hdfcuat.bank.in (UAT) or https://smartgateway.hdfcbank.com (Live)"
+                className="w-full px-3 py-2 bg-slate-50 border border-slate-200 rounded-xl font-mono text-xs focus:bg-white focus:ring-2 focus:ring-indigo-500"
+              />
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                HDFC API Key
+              </label>
+              <div className="relative">
+                <Key className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
+                <input
+                  type={showApiKey ? 'text' : 'password'}
+                  value={apiKey}
+                  onChange={(e) => setApiKey(e.target.value)}
+                  placeholder="Leave blank to keep existing API Key"
+                  className="w-full pl-9 pr-10 py-2 bg-slate-50 border border-slate-200 rounded-xl font-mono text-xs focus:bg-white focus:ring-2 focus:ring-indigo-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowApiKey(!showApiKey)}
+                  className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+                >
+                  {showApiKey ? <EyeOff size={16} /> : <Eye size={16} />}
+                </button>
+              </div>
+            </div>
+
+            <div>
+              <label className="block font-semibold text-slate-700 mb-1">
+                Response / Checksum Key
+              </label>
+              <div className="relative">
+                <Lock className="w-4 h-4 absolute left-3 top-2.5 text-slate-400" />
+                <input
+                  type={showResponseKey ? 'text' : 'password'}
+                  value={responseKey}
+                  onChange={(e) => setResponseKey(e.target.value)}
+                  placeholder="Leave blank to keep existing Response Key"
+                  className="w-full pl-9 pr-10 py-2 bg-slate-50 border border-slate-200 rounded-xl font-mono text-xs focus:bg-white focus:ring-2 focus:ring-indigo-500"
+                />
+                <button
+                  type="button"
+                  onClick={() => setShowResponseKey(!showResponseKey)}
+                  className="absolute right-3 top-2.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+                >
+                  {showResponseKey ? <EyeOff size={16} /> : <Eye size={16} />}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-100 bg-slate-50 p-4 grid grid-cols-1 sm:grid-cols-4 gap-4">
+            <div>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Current API Key</p>
+              <p className="mt-1 font-mono font-bold text-slate-900">
+                {hdfcMeta?.apiKeyMasked || 'Configured via env'}
+              </p>
+            </div>
+            <div>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Response Key</p>
+              <p className="mt-1 font-mono font-bold text-slate-900">
+                {hdfcMeta?.responseKeyMasked || 'Configured via env'}
+              </p>
+            </div>
+            <div>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Config Source</p>
+              <p className="mt-1 font-bold text-slate-900 capitalize">
+                {hdfcMeta?.source || 'environment'}
+              </p>
+            </div>
+            <div>
+              <p className="text-[10px] font-bold uppercase tracking-wider text-slate-400">Webhook Path</p>
+              <p className="mt-1 font-mono font-bold text-indigo-700">/api/payment/webhook</p>
+            </div>
+          </div>
+
+          {hdfcMessage && (
+            <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-700 font-bold">
+              {hdfcMessage}
+            </div>
+          )}
+
+          {hdfcError && (
+            <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 font-bold">
+              {hdfcError}
+            </div>
+          )}
+
+          <div className="flex justify-end">
+            <button
+              type="button"
+              onClick={handleSaveHdfcSettings}
+              disabled={savingHdfc || !merchantId.trim()}
+              className="px-5 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs flex items-center gap-2 shadow-xs transition disabled:opacity-50 cursor-pointer"
+            >
+              {savingHdfc ? <KeyRound className="w-4 h-4 animate-pulse" /> : <Save className="w-4 h-4" />}
+              <span>{savingHdfc ? 'Saving HDFC Settings...' : 'Save HDFC SmartGateway Settings'}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <form onSubmit={handleSave} className="space-y-8 text-xs">
         {/* 2. Landing Page Stats Strip Configuration */}
         <div className="bg-white border border-slate-200 rounded-3xl p-6 shadow-xs">
           <div className="flex items-center gap-2 pb-4 border-b border-slate-100 mb-5">
@@ -502,10 +574,9 @@ export default function SiteSettings() {
             ) : (
               <Save className="w-4 h-4" />
             )}
-            <span>Save All Settings & Razorpay Keys</span>
+            <span>Save Site Settings</span>
           </button>
         </div>
-
       </form>
     </div>
   );

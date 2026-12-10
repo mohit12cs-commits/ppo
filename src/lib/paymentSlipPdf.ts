@@ -16,8 +16,26 @@ export async function generatePaymentSlipPdf(
   const phone = profile.contactNumber || 'N/A';
   const domain = profile.internshipDomain || 'NEP-2020 Industrial Internship';
 
-  const paymentId = paymentData?.razorpayPaymentId || profile.razorpayPaymentId || `pay_mock_${Date.now()}`;
-  const orderId = paymentData?.razorpayOrderId || profile.razorpayOrderId || `order_mock_${Date.now()}`;
+  const paymentId =
+    paymentData?.hdfcPaymentId ||
+    paymentData?.paymentId ||
+    paymentData?.razorpayPaymentId ||
+    profile.hdfcPaymentId ||
+    profile.paymentId ||
+    profile.razorpayPaymentId ||
+    `pay_${Date.now()}`;
+  const orderId =
+    paymentData?.hdfcOrderId ||
+    paymentData?.orderId ||
+    paymentData?.razorpayOrderId ||
+    profile.hdfcOrderId ||
+    profile.orderId ||
+    profile.razorpayOrderId ||
+    `order_${Date.now()}`;
+  const gatewayLabel =
+    (paymentData?.paymentGateway || profile.paymentGateway) === 'razorpay'
+      ? 'Razorpay Secured'
+      : 'HDFC SmartGateway';
   const amount = paymentData?.amount || profile.paymentAmount || 1000;
   
   const paymentDate = profile.paymentVerifiedAt 
@@ -76,7 +94,7 @@ export async function generatePaymentSlipPdf(
   pdf.text(`REC-${paymentId.slice(-8).toUpperCase()}`, ML + 6, y + 16);
   pdf.setFont('Helvetica', 'normal');
   pdf.text(paymentDate, ML + 60, y + 16);
-  pdf.text('Razorpay Secured', ML + 120, y + 16);
+  pdf.text(gatewayLabel, ML + 120, y + 16);
 
   y += 34;
 
@@ -168,14 +186,14 @@ export async function generatePaymentSlipPdf(
   pdf.text(`INR ${amount.toLocaleString('en-IN')}.00`, W - ML - 38, y + 7);
   y += 18;
 
-  // Identifiers Box (Razorpay Order & Payment ID)
+  // Identifiers Box (Gateway Order & Payment ID)
   pdf.setFillColor(241, 245, 249);
   pdf.roundedRect(ML, y, W - 2 * ML, 16, 2, 2, 'F');
   pdf.setFont('Helvetica', 'normal');
   pdf.setFontSize(8);
   pdf.setTextColor(100, 116, 139);
-  pdf.text(`Razorpay Payment ID: ${paymentId}`, ML + 4, y + 6);
-  pdf.text(`Razorpay Order ID: ${orderId}`, ML + 4, y + 11);
+  pdf.text(`Transaction / Payment ID: ${paymentId}`, ML + 4, y + 6);
+  pdf.text(`Gateway Order ID: ${orderId}`, ML + 4, y + 11);
   y += 24;
 
   // QR Code & Signatory Verification Footer

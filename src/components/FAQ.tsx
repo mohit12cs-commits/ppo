@@ -22,8 +22,8 @@ export const FAQ: React.FC = () => {
       a: 'Students who submit all project milestones with high quality and score Grade A/A+ receive a personalized Letter of Recommendation signed by our lead technical architects and senior mentors.'
     },
     {
-      q: 'How do I pay the enrollment / kit fee and is Razorpay secure?',
-      a: 'All transactions are processed securely via Razorpay with 256-bit SSL encryption. We support UPI (Google Pay, PhonePe, Paytm), NetBanking, Credit/Debit Cards, and Wallets. You will receive an instant payment receipt upon completion.'
+      q: 'How do I pay the enrollment / kit fee and is HDFC SmartGateway secure?',
+      a: 'All transactions are processed securely via HDFC Bank SmartGateway with 256-bit SSL encryption. We support UPI (Google Pay, PhonePe, Paytm), NetBanking, and Credit/Debit Cards. You will receive an instant payment receipt upon completion.'
     }
   ];
 

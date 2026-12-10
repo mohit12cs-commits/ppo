@@ -24,6 +24,11 @@ export interface UserProfile {
   paymentStatus?: 'pending' | 'success' | 'rejected';
   paymentAmount?: number;
   paymentVerifiedAt?: string;
+  paymentGateway?: 'hdfc' | 'razorpay' | string;
+  orderId?: string;
+  paymentId?: string;
+  hdfcOrderId?: string;
+  hdfcPaymentId?: string;
   razorpayOrderId?: string;
   razorpayPaymentId?: string;
   offerLetterTemplateId?: string;
@@ -142,6 +147,12 @@ export interface PaymentRecord {
   studentName?: string;
   studentEmail?: string;
   college?: string;
+  paymentGateway?: 'hdfc' | 'razorpay' | string;
+  orderId?: string;
+  paymentId?: string;
+  hdfcOrderId?: string;
+  hdfcPaymentId?: string;
+  gatewayStatus?: string;
   razorpayOrderId: string;
   razorpayPaymentId: string;
   amount: number;
@@ -150,6 +161,19 @@ export interface PaymentRecord {
   status: 'success' | 'failed' | 'pending';
   timestamp: string;
   verifiedBy?: string;
+}
+
+export interface HdfcSettings {
+  hasDatabaseConfig?: boolean;
+  merchantId: string;
+  paymentPageClientId: string;
+  baseUrl: string;
+  apiKeyMasked?: string;
+  responseKeyMasked?: string;
+  source?: 'database' | 'environment' | 'default' | 'missing';
+  isUat?: boolean;
+  updatedAt?: string | null;
+  updatedBy?: string | null;
 }
 
 export interface RazorpaySettings {
