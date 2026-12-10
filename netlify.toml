@@ -12,6 +12,7 @@
   to = "/.netlify/functions/payment-callback"
   status = 200
 
+
 [[redirects]]
   from = "/api/payment/order"
   to = "/.netlify/functions/payment-order"
