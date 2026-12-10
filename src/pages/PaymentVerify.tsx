@@ -102,6 +102,7 @@ export default function PaymentVerify() {
           body: JSON.stringify({
             ...allParams,
             order_id: orderId,
+            orderToken: sessionStorage.getItem('hdfcOrderToken') || undefined,
           }),
         });
 
@@ -175,6 +176,7 @@ export default function PaymentVerify() {
           }
 
           sessionStorage.removeItem('hdfcPaymentOrderId');
+          sessionStorage.removeItem('hdfcOrderToken');
           const safeReturnTo = getSafeReturnPath(sessionStorage.getItem('paymentReturnTo'));
           sessionStorage.removeItem('paymentReturnTo');
           setReturnDestination(auth.currentUser ? safeReturnTo : '/login?paid=true');

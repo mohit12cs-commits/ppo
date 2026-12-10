@@ -29,6 +29,8 @@ import {
   resolveCollegeFee,
   resolveSafeAppOrigin,
   savePaymentOrderRecord,
+  signOrderToken,
+  verifyOrderToken,
 } from './server/hdfc';
 
 dotenv.config({ override: process.env.NODE_ENV !== 'production' });
@@ -486,10 +488,23 @@ app.post('/api/payment/order', async (req, res) => {
       createdAt,
     });
 
+    const orderToken = signOrderToken(
+      {
+        orderId,
+        userId: student.uid,
+        studentName: student.fullName || '',
+        studentEmail: student.email || '',
+        college: student.college || '',
+        amount,
+      },
+      config.apiKey
+    );
+
     return res.json({
       status: 'success',
       id: orderId,
       orderId,
+      orderToken,
       amount,
       currency: 'INR',
       paymentUrl,
@@ -647,13 +662,23 @@ app.post('/api/payment/verify', async (req, res) => {
       });
     }
 
+    const hdfcConfig = await getHdfcConfig();
     const orderSnap = await findPaymentOrder(String(orderReference));
-    if (!orderSnap) {
-      return res.status(404).json({ status: 'failure', message: 'Payment order not found' });
+    let orderData: Record<string, any> | null = orderSnap?.data || null;
+    let orderId = orderData?.orderId || orderData?.hdfcOrderId || orderSnap?.id;
+
+    if (!orderData && body.orderToken) {
+      const tokenPayload = verifyOrderToken(body.orderToken, hdfcConfig.apiKey);
+      const candidates = getOrderReferenceCandidates(String(orderReference));
+      if (tokenPayload && candidates.includes(tokenPayload.orderId)) {
+        orderData = tokenPayload;
+        orderId = tokenPayload.orderId;
+      }
     }
 
-    const orderData = orderSnap.data;
-    const orderId = orderData.orderId || orderData.hdfcOrderId || orderSnap.id;
+    if (!orderData || !orderId) {
+      return res.status(404).json({ status: 'failure', message: 'Payment order not found' });
+    }
 
     if (authCtx) {
       const isOwnPayment = orderData.userId === authCtx.decoded.uid;
@@ -669,7 +694,7 @@ app.post('/api/payment/verify', async (req, res) => {
     if (orderData.status === 'success') {
       return res.json({
         status: 'success',
-        persistedByServer: orderSnap.fromFirestore,
+        persistedByServer: Boolean(orderSnap?.fromFirestore),
         userId: orderData.userId,
         studentName: orderData.studentName || '',
         studentEmail: orderData.studentEmail || '',
@@ -684,7 +709,6 @@ app.post('/api/payment/verify', async (req, res) => {
       });
     }
 
-    const hdfcConfig = await getHdfcConfig();
     const hdfcOrder = await checkHdfcOrderStatus(hdfcConfig, orderId);
     const status = String(hdfcOrder?.status || '').toUpperCase();
 

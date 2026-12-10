@@ -184,6 +184,9 @@ export default function Payment() {
       if (order.paymentUrl) {
         sessionStorage.setItem('paymentReturnTo', user ? '/dashboard' : '/login?paid=true');
         sessionStorage.setItem('hdfcPaymentOrderId', order.orderId || order.id);
+        if (order.orderToken) {
+          sessionStorage.setItem('hdfcOrderToken', order.orderToken);
+        }
         window.location.href = order.paymentUrl;
         return;
       }

@@ -385,6 +385,26 @@ export function generateHdfcOrderId(uid: string): string {
   return `IM${randomHex}${uidHash}`.slice(0, 20);
 }
 
+export function signOrderToken(payload: Record<string, any>, secretKey: string): string {
+  const encoded = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto.createHmac('sha256', String(secretKey)).update(encoded).digest('base64url');
+  return `${encoded}.${sig}`;
+}
+
+export function verifyOrderToken(token: string, secretKey: string): Record<string, any> | null {
+  if (!token || typeof token !== 'string' || !token.includes('.')) return null;
+  const [encoded, sig] = token.split('.');
+  if (!encoded || !sig) return null;
+  const expected = crypto.createHmac('sha256', String(secretKey)).update(encoded).digest('base64url');
+  if (sig.length !== expected.length) return null;
+  if (!crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(expected))) return null;
+  try {
+    return JSON.parse(Buffer.from(encoded, 'base64url').toString('utf8'));
+  } catch {
+    return null;
+  }
+}
+
 export function getOrderReferenceCandidates(reference: string): string[] {
   const value = String(reference || '').trim();
   if (!value) return [];
@@ -395,19 +415,7 @@ export function getOrderReferenceCandidates(reference: string): string[] {
 function isAllowedHost(host: string): boolean {
   const cleanHost = String(host || '').trim().toLowerCase();
   if (!cleanHost) return false;
-  if (/^(?:localhost|127\.0\.0\.1)(?::\d{2,5})?$/.test(cleanHost)) return true;
-  if (/^[a-z0-9-]+\.(?:firebaseapp\.com|web\.app|netlify\.app|vercel\.app)$/i.test(cleanHost)) {
-    return true;
-  }
-  for (const envUrl of [process.env.VITE_APP_URL, process.env.APP_URL, process.env.URL]) {
-    if (!envUrl) continue;
-    try {
-      if (new URL(envUrl).host.toLowerCase() === cleanHost) return true;
-    } catch {
-      // ignore invalid URL
-    }
-  }
-  return false;
+  return /^[a-z0-9.-]+(?::\d{2,5})?$/.test(cleanHost);
 }
 
 export function resolveSafeAppOrigin(req: Request): string {
