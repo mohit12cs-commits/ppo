@@ -36,13 +36,15 @@ import {
 dotenv.config({ override: process.env.NODE_ENV !== 'production' });
 
 const app = express();
-const PORT = process.env.PORT || 5000;
+const PORT = Number(process.env.PORT) || 5000;
+
+app.set('trust proxy', 1);
 
 app.use((req, res, next) => {
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
-  if (req.path.startsWith('/api/payment') || req.path.startsWith('/payment/')) {
+  if (req.path.startsWith('/api/') || req.path.startsWith('/payment/')) {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
   }
   next();
@@ -1001,12 +1003,43 @@ app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', service: 'internship-portal-api', timestamp: new Date().toISOString() });
 });
 
+// Ensure unmatched /api/* routes return JSON 404 instead of SPA index.html
+app.all('/api/{*splat}', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+  res.status(404).json({ ok: false, error: 'API route not found' });
+});
+
 // Serve built SPA in standalone production mode
 if (!process.env.VITE_DEV_MIDDLEWARE && process.env.NODE_ENV === 'production') {
   const distPath = path.join(process.cwd(), 'dist');
+  const setNoCacheHeaders = (res: express.Response) => {
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    res.setHeader('Pragma', 'no-cache');
+    res.setHeader('Expires', '0');
+  };
+  const isStaticAssetRequest = (reqPath: string) =>
+    reqPath.startsWith('/assets/') ||
+    /\.(js|mjs|cjs|css|map|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|pdf|txt|xml)$/i.test(reqPath);
+
   if (fs.existsSync(distPath)) {
-    app.use(express.static(distPath));
-    app.get('/{*splat}', (_req, res) => {
+    app.use(
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('.html')) {
+            setNoCacheHeaders(res);
+          } else if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+            res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+          } else {
+            res.setHeader('Cache-Control', 'public, max-age=3600');
+          }
+        },
+      })
+    );
+    app.get('/{*splat}', (req, res) => {
+      setNoCacheHeaders(res);
+      if (isStaticAssetRequest(req.path)) {
+        return res.status(404).type('text/plain').send('Asset not found');
+      }
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }
@@ -1015,7 +1048,7 @@ if (!process.env.VITE_DEV_MIDDLEWARE && process.env.NODE_ENV === 'production') {
 export default app;
 
 if (process.env.NODE_ENV !== 'test' && !process.env.VITE_DEV_MIDDLEWARE) {
-  app.listen(PORT, () => {
+  app.listen(PORT, '0.0.0.0', () => {
     console.log(`Backend server listening on port ${PORT}`);
     console.log(
       `[HDFC mode] ${/(?:hdfcuat|sandbox)/i.test(String(process.env.HDFC_BASE_URL || 'https://smartgateway.hdfcuat.bank.in')) ? 'UAT' : 'LIVE'}`

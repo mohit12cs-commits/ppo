@@ -1,0 +1,65 @@
+name: Deploy PPU Portal to Hostinger KVM4
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-ppo-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Build & Deploy on Hostinger KVM4
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate deployment secrets
+        env:
+          KVM_HOST: ${{ secrets.KVM_HOST }}
+          KVM_USER: ${{ secrets.KVM_USER }}
+          KVM_SSH_KEY: ${{ secrets.KVM_SSH_KEY }}
+        run: |
+          if [ -z "$KVM_HOST" ] || [ -z "$KVM_USER" ] || [ -z "$KVM_SSH_KEY" ]; then
+            echo "Missing KVM_HOST, KVM_USER, or KVM_SSH_KEY repository secret."
+            exit 1
+          fi
+
+      - name: Configure SSH
+        env:
+          KVM_HOST: ${{ secrets.KVM_HOST }}
+          KVM_PORT: ${{ secrets.KVM_PORT }}
+          KVM_SSH_KEY: ${{ secrets.KVM_SSH_KEY }}
+        run: |
+          PORT="${KVM_PORT:-22}"
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$KVM_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -p "$PORT" -H "$KVM_HOST" >> ~/.ssh/known_hosts
+
+      - name: Deploy over SSH
+        env:
+          KVM_HOST: ${{ secrets.KVM_HOST }}
+          KVM_PORT: ${{ secrets.KVM_PORT }}
+          KVM_USER: ${{ secrets.KVM_USER }}
+        run: |
+          PORT="${KVM_PORT:-22}"
+          ssh -i ~/.ssh/id_deploy -p "$PORT" -o BatchMode=yes "$KVM_USER@$KVM_HOST" << 'EOF'
+            set -euo pipefail
+            cd /var/www/ppo
+            git fetch origin main
+            git checkout main
+            git reset --hard origin/main
+            npm ci --include=dev
+            npm run build
+            pm2 startOrReload ecosystem.config.cjs --update-env
+            pm2 save
+            sleep 2
+            curl -fsS http://127.0.0.1:3002/api/health
+          EOF
+
+      - name: Clean up SSH key
+        if: always()
+        run: rm -f ~/.ssh/id_deploy
