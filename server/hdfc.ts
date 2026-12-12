@@ -90,6 +90,16 @@ function cleanEnvValue(value?: string): string {
 
 function findServiceAccountPath(): string | null {
   const cwd = process.cwd();
+  const envConfiguredPath = cleanEnvValue(
+    process.env.GOOGLE_APPLICATION_CREDENTIALS || process.env.FIREBASE_SERVICE_ACCOUNT_PATH
+  );
+  if (envConfiguredPath) {
+    const resolvedEnvPath = path.isAbsolute(envConfiguredPath)
+      ? envConfiguredPath
+      : path.join(cwd, envConfiguredPath);
+    if (fs.existsSync(resolvedEnvPath)) return resolvedEnvPath;
+  }
+
   const explicit = ['service-account.json', 'ppointern-firebase-adminsdk-fbsvc-163284a033.json'];
   for (const name of explicit) {
     const candidate = path.join(cwd, name);
@@ -116,26 +126,28 @@ export function getFirebaseProjectId(): string {
 }
 
 function getFirebaseAdminCredential(): admin.credential.Credential {
-  const saPath = findServiceAccountPath();
-  if (saPath) {
-    const parsed = JSON.parse(fs.readFileSync(saPath, 'utf8'));
-    return admin.credential.cert(parsed);
-  }
-
   if (process.env.FIREBASE_SERVICE_ACCOUNT) {
     return admin.credential.cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT));
   }
 
   const projectId = getFirebaseProjectId();
   const clientEmail = cleanEnvValue(process.env.FIREBASE_CLIENT_EMAIL);
-  const privateKey = process.env.FIREBASE_PRIVATE_KEY
-    ? cleanEnvValue(process.env.FIREBASE_PRIVATE_KEY)
-        .replace(/\\\\n/g, '\n')
-        .replace(/\\n/g, '\n')
-    : '';
+  const privateKey = process.env.FIREBASE_PRIVATE_KEY_BASE64
+    ? Buffer.from(cleanEnvValue(process.env.FIREBASE_PRIVATE_KEY_BASE64), 'base64').toString('utf8')
+    : process.env.FIREBASE_PRIVATE_KEY
+      ? cleanEnvValue(process.env.FIREBASE_PRIVATE_KEY)
+          .replace(/\\\\n/g, '\n')
+          .replace(/\\n/g, '\n')
+      : '';
 
   if (clientEmail && privateKey) {
     return admin.credential.cert({ projectId, clientEmail, privateKey });
+  }
+
+  const saPath = findServiceAccountPath();
+  if (saPath) {
+    const parsed = JSON.parse(fs.readFileSync(saPath, 'utf8'));
+    return admin.credential.cert(parsed);
   }
 
   return admin.credential.applicationDefault();

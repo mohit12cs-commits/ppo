@@ -1,5 +1,5 @@
+import './server/load-env';
 import express from 'express';
-import dotenv from 'dotenv';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -33,10 +33,27 @@ import {
   verifyOrderToken,
 } from './server/hdfc';
 
-dotenv.config({ override: process.env.NODE_ENV !== 'production' });
-
 const app = express();
 const PORT = Number(process.env.PORT) || 5000;
+
+function cleanEnvValue(value?: string): string {
+  return String(value || '')
+    .trim()
+    .replace(/,$/, '')
+    .replace(/^['"]|['"]$/g, '')
+    .replace(/,$/, '')
+    .trim();
+}
+
+function getConfiguredAppUrl(): string {
+  for (const raw of [process.env.VITE_APP_URL, process.env.APP_URL, process.env.URL]) {
+    const candidate = cleanEnvValue(raw);
+    if (candidate && /^https?:\/\//i.test(candidate)) {
+      return candidate.replace(/\/+$/, '');
+    }
+  }
+  return 'http://localhost:5173';
+}
 
 app.set('trust proxy', 1);
 
@@ -53,50 +70,58 @@ app.use((req, res, next) => {
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ limit: '10mb', extended: true }));
 
-// Optional legacy Razorpay instance if keys are configured
-const razorpayKeyId = process.env.VITE_RAZORPAY_KEY_ID || process.env.RAZORPAY_KEY_ID;
-const razorpayKeySecret = process.env.RAZORPAY_KEY_SECRET;
-
-let razorpayInstance: Razorpay | null = null;
-if (razorpayKeyId && razorpayKeySecret && !razorpayKeyId.includes('YourKeyIdHere')) {
-  razorpayInstance = new Razorpay({
-    key_id: razorpayKeyId,
-    key_secret: razorpayKeySecret,
+function getRazorpayInstance(): Razorpay | null {
+  const keyId = cleanEnvValue(process.env.RAZORPAY_KEY_ID || process.env.VITE_RAZORPAY_KEY_ID);
+  const keySecret = cleanEnvValue(process.env.RAZORPAY_KEY_SECRET);
+  if (!keyId || !keySecret || keyId.includes('YourKeyIdHere') || keySecret.includes('YourRazorpaySecretHere')) {
+    return null;
+  }
+  return new Razorpay({
+    key_id: keyId,
+    key_secret: keySecret,
   });
 }
 
-// Initialize Nodemailer SMTP Transporter
-const smtpHost = process.env.SMTP_HOST || 'smtp.gmail.com';
-const smtpPort = Number(process.env.SMTP_PORT) || 465;
-const smtpUser = (process.env.SMTP_USER || 'mohit12cs@gmail.com').replace(/^["']|["']$/g, '').trim();
-const smtpPass = (process.env.SMTP_PASS || 'twrv msap hfua yhcb').replace(/^["']|["']$/g, '').trim();
-const smtpTransporter = nodemailer.createTransport({
-  host: smtpHost,
-  port: smtpPort,
-  secure: smtpPort === 465,
-  auth: {
-    user: smtpUser,
-    pass: smtpPass,
-  },
-  tls: {
-    rejectUnauthorized: false,
-  },
-});
+let cachedSmtpKey = '';
+let cachedSmtpTransporter: nodemailer.Transporter | null = null;
+
+function getSmtpTransporter(): nodemailer.Transporter {
+  const host = cleanEnvValue(process.env.SMTP_HOST || process.env.MAIL_HOST) || 'smtp.gmail.com';
+  const port = Number(cleanEnvValue(process.env.SMTP_PORT || process.env.MAIL_PORT) || 465);
+  const user = cleanEnvValue(process.env.SMTP_USER || process.env.MAIL_USER);
+  const pass = cleanEnvValue(process.env.SMTP_PASS || process.env.MAIL_PASS);
+  if (!user || !pass) {
+    throw new Error('SMTP credentials (SMTP_USER / SMTP_PASS) are not configured in environment.');
+  }
+  const cacheKey = `${host}|${port}|${user}|${pass}`;
+  if (!cachedSmtpTransporter || cachedSmtpKey !== cacheKey) {
+    cachedSmtpTransporter = nodemailer.createTransport({
+      host,
+      port,
+      secure: port === 465,
+      auth: { user, pass },
+    });
+    cachedSmtpKey = cacheKey;
+  }
+  return cachedSmtpTransporter;
+}
 
 function getCurrentMailFrom(): string {
-  return (process.env.MAIL_FROM || 'InternMitra <mohit12cs@gmail.com>')
-    .replace(/^["']|["']$/g, '')
-    .trim();
+  const configured = cleanEnvValue(process.env.MAIL_FROM);
+  if (configured) return configured;
+  const smtpUser = cleanEnvValue(process.env.SMTP_USER || process.env.MAIL_USER);
+  const brand = cleanEnvValue(process.env.VITE_APP_NAME) || 'InternMitra';
+  return smtpUser ? `${brand} <${smtpUser}>` : 'InternMitra <no-reply@ppu.nhrpo.in>';
 }
 
 function getDynamicCompanyName(customName?: string): string {
   if (customName && customName.trim()) return customName.trim();
-  const raw = (process.env.MAIL_FROM || '').replace(/^["']|["']$/g, '').trim();
+  const raw = cleanEnvValue(process.env.MAIL_FROM);
   const match = raw.match(/^"?([^"<@]+)"?\s*</) || raw.match(/^([^<@]+)/);
   if (match && match[1].trim()) {
     return match[1].trim();
   }
-  return process.env.VITE_APP_NAME || 'InternMitra';
+  return cleanEnvValue(process.env.VITE_APP_NAME) || 'InternMitra';
 }
 
 async function sendPaymentConfirmedEmail(
@@ -107,9 +132,9 @@ async function sendPaymentConfirmedEmail(
 ) {
   if (!student?.email) return { skipped: true, reason: 'missing_email' };
   const companyName = getDynamicCompanyName();
-  const appUrl = process.env.VITE_APP_URL || 'http://localhost:5173';
+  const appUrl = getConfiguredAppUrl();
 
-  const info = await smtpTransporter.sendMail({
+  const info = await getSmtpTransporter().sendMail({
     from: getCurrentMailFrom(),
     to: student.email,
     subject: `Payment Verified & Enrollment Active - ${companyName}`,
@@ -207,7 +232,7 @@ app.post('/api/send-welcome-email', async (req, res) => {
             </p>
 
             <div style="text-align: center; margin: 28px 0 10px;">
-              <a href="${process.env.VITE_APP_URL || 'http://localhost:5173'}/login" style="background-color: #4f46e5; color: #ffffff; padding: 12px 28px; text-decoration: none; border-radius: 8px; font-weight: bold; font-size: 14px; display: inline-block;">
+              <a href="${getConfiguredAppUrl()}/login" style="background-color: #4f46e5; color: #ffffff; padding: 12px 28px; text-decoration: none; border-radius: 8px; font-weight: bold; font-size: 14px; display: inline-block;">
                 Access Student Dashboard
               </a>
             </div>
@@ -221,7 +246,7 @@ app.post('/api/send-welcome-email', async (req, res) => {
       `,
     };
 
-    const info = await smtpTransporter.sendMail(mailOptions);
+    const info = await getSmtpTransporter().sendMail(mailOptions);
     console.log(`Welcome email dispatched successfully to ${email} (Message ID: ${info.messageId}) [Brand: ${companyName}]`);
     return res.json({ success: true, messageId: info.messageId, companyName });
   } catch (err: any) {
@@ -916,6 +941,7 @@ app.get('/api/payment/sync', async (req, res) => {
     const result = await reconcilePendingOrders(count, 'admin_sync');
 
     let razorpayItems: any[] = [];
+    const razorpayInstance = getRazorpayInstance();
     if (razorpayInstance) {
       try {
         const response = await razorpayInstance.payments.all({ count });
@@ -957,7 +983,7 @@ app.post('/api/admin/change-student-password', async (req, res) => {
 
     const companyName = getDynamicCompanyName(req.body.companyName);
     try {
-      await smtpTransporter.sendMail({
+      await getSmtpTransporter().sendMail({
         from: getCurrentMailFrom(),
         to: studentEmail,
         subject: `Your ${companyName} Portal Password Has Been Updated`,
@@ -976,7 +1002,7 @@ app.post('/api/admin/change-student-password', async (req, res) => {
               </div>
               <p style="font-size: 12px; color: #64748b;">You can now use this password to sign in and access your student dashboard, Offer Letter, and learning modules.</p>
               <div style="text-align: center; margin: 24px 0 10px;">
-                <a href="${process.env.VITE_APP_URL || 'http://localhost:5173'}/login" style="background-color: #4f46e5; color: #ffffff; padding: 10px 24px; text-decoration: none; border-radius: 8px; font-weight: bold; font-size: 13px; display: inline-block;">
+                <a href="${getConfiguredAppUrl()}/login" style="background-color: #4f46e5; color: #ffffff; padding: 10px 24px; text-decoration: none; border-radius: 8px; font-weight: bold; font-size: 13px; display: inline-block;">
                   Sign In to Dashboard
                 </a>
               </div>
